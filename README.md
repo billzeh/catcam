@@ -88,7 +88,7 @@ A Python script running as a systemd service on the Pi:
 Files are in `catcam/`. Copy them to `~/catcam/` on the Pi, then:
 
 ```bash
-sudo apt install -y --no-install-recommends python3-picamera2 python3-paho-mqtt
+sudo apt install -y --no-install-recommends python3-picamera2 python3-paho-mqtt python3-gpiozero python3-lgpio
 cd ~/catcam
 cp catcam.env.example catcam.env && chmod 600 catcam.env
 nano catcam.env                       # set MQTT_HOST, MQTT_USER, MQTT_PASSWORD

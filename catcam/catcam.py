@@ -15,7 +15,8 @@ import os
 import signal
 import threading
 import time
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
@@ -94,15 +95,38 @@ class Camera:
             self.cam.close()
 
 
-def save_snapshot(data):
-    if not SNAPSHOT_DIR:
-        return
-    folder = Path(SNAPSHOT_DIR)
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / datetime.now().strftime("%Y%m%d-%H%M%S.jpg")).write_bytes(data)
-    files = sorted(folder.glob("*.jpg"))
-    for old in files[:-SNAPSHOT_KEEP] if SNAPSHOT_KEEP > 0 else []:
-        old.unlink(missing_ok=True)
+class SnapshotStore:
+    """Optionally keeps JPEGs in SNAPSHOT_DIR, pruned to the newest SNAPSHOT_KEEP.
+
+    Disk errors are logged and never stop the service.
+    """
+
+    def __init__(self):
+        self.folder = None
+        if not SNAPSHOT_DIR:
+            return
+        try:
+            folder = Path(SNAPSHOT_DIR)
+            folder.mkdir(parents=True, exist_ok=True)
+            # UTC names sort in time order, even across the DST fall-back hour.
+            self.files = deque(sorted(folder.glob("*.jpg")))
+            self.folder = folder
+            log.info("Saving snapshots to %s", folder)
+        except OSError:
+            log.exception("Can't use SNAPSHOT_DIR %s; not saving snapshots", SNAPSHOT_DIR)
+
+    def save(self, data):
+        if self.folder is None:
+            return
+        name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ.jpg")
+        try:
+            path = self.folder / name
+            path.write_bytes(data)
+            self.files.append(path)
+            while SNAPSHOT_KEEP > 0 and len(self.files) > SNAPSHOT_KEEP:
+                self.files.popleft().unlink(missing_ok=True)
+        except OSError:
+            log.exception("Failed to save snapshot %s", name)
 
 
 # --- MQTT / Home Assistant --------------------------------------------------
@@ -154,7 +178,11 @@ def discovery_configs():
 
 class Publisher:
     def __init__(self):
+        # announce() runs on paho's network thread; the lock keeps it from
+        # interleaving with the main thread's state and snapshot publishes.
+        self.lock = threading.Lock()
         self.visit_on = False
+        self.unsent_snapshot = None
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=DEVICE_ID)
         if MQTT_USER:
             self.client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
@@ -190,14 +218,29 @@ class Publisher:
         for topic, config in discovery_configs().items():
             self.client.publish(topic, json.dumps(config), qos=1, retain=True)
         self.client.publish(T_STATUS, "online", qos=1, retain=True)
-        self.visit(self.visit_on)
+        with self.lock:
+            self.client.publish(T_VISIT, "ON" if self.visit_on else "OFF", qos=1, retain=True)
+            if self.unsent_snapshot is not None:
+                log.info("Sending snapshot taken while offline")
+                self.client.publish(T_SNAPSHOT, self.unsent_snapshot, qos=1, retain=True)
+                self.unsent_snapshot = None
 
     def visit(self, on):
-        self.visit_on = on
-        self.client.publish(T_VISIT, "ON" if on else "OFF", qos=1, retain=True)
+        with self.lock:
+            self.visit_on = on
+            self.client.publish(T_VISIT, "ON" if on else "OFF", qos=1, retain=True)
 
     def snapshot(self, data):
-        self.client.publish(T_SNAPSHOT, data, qos=0, retain=True)
+        # Only the newest image matters, so while offline keep just the latest
+        # one and send it on reconnect, rather than queueing every capture.
+        with self.lock:
+            if self.client.is_connected():
+                self.client.publish(T_SNAPSHOT, data, qos=1, retain=True)
+                self.unsent_snapshot = None
+            else:
+                if self.unsent_snapshot is None:
+                    log.warning("MQTT offline; will send the latest snapshot on reconnect")
+                self.unsent_snapshot = data
 
     def last_visit(self, start, duration_s):
         payload = {"start": start.isoformat(timespec="seconds"), "duration_s": duration_s}
@@ -221,6 +264,30 @@ def seconds_since_boot():
         return float(f.read().split()[0])
 
 
+TIMESYNC_FLAG = Path("/run/systemd/timesync/synchronized")
+TIMESYNC_MAX_WAIT = 120
+
+
+def wait_for_clock(stop):
+    """The Pi has no RTC: after a power cut the clock is wrong until NTP syncs.
+
+    Wait (up to TIMESYNC_MAX_WAIT s) so visit timestamps are right, but carry on
+    without sync so the service still works when the internet is down.
+    systemd-timesyncd creates TIMESYNC_FLAG once the clock is synchronized.
+    """
+    if TIMESYNC_FLAG.exists() or not TIMESYNC_FLAG.parent.exists():
+        return
+    log.info("Waiting up to %d s for the clock to sync", TIMESYNC_MAX_WAIT)
+    deadline = time.monotonic() + TIMESYNC_MAX_WAIT
+    while not TIMESYNC_FLAG.exists() and time.monotonic() < deadline:
+        if stop.wait(1):
+            return
+    if TIMESYNC_FLAG.exists():
+        log.info("Clock synchronized")
+    else:
+        log.warning("Clock not synchronized; visit times may be wrong until it is")
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -231,7 +298,11 @@ def main():
     pub = Publisher()
     pub.start()
     camera = Camera()
+    store = SnapshotStore()
     pir = MotionSensor(PIR_GPIO)
+
+    # Runs during the PIR warm-up, so it usually adds no delay.
+    wait_for_clock(stop)
 
     # Only wait out the PIR warm-up if we're starting soon after boot.
     warmup_left = WARMUP - seconds_since_boot()
@@ -251,7 +322,7 @@ def main():
         data = camera.jpeg()
         if data:
             pub.snapshot(data)
-            save_snapshot(data)
+            store.save(data)
 
     def end_visit():
         nonlocal visit_start
