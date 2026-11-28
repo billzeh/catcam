@@ -1,0 +1,39 @@
+# Archive each visit's images to /media/catcam, and prune old ones.
+shell_command:
+  catcam_prune: "find /media/catcam -type f -name '*.jpg' -mtime +30 -delete"
+
+automation:
+  - id: catcam_archive_visit
+    alias: "CatCam: archive visit images"
+    mode: queued
+    triggers:
+      - trigger: mqtt
+        topic: catcam/last_visit
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.payload_json.has_images | default(false) }}"
+    actions:
+      - variables:
+          # Named by visit start, so the retained message re-sent when Home
+          # Assistant restarts just overwrites the same files.
+          base: >-
+            /media/catcam/{{ (trigger.payload_json.start | as_datetime | as_local).strftime('%Y-%m/%Y-%m-%d_%H%M%S') }}
+      - delay: 2  # let the images, sent just before, reach the camera entities
+      - action: camera.snapshot
+        target:
+          entity_id: camera.catcam_last_visitor
+        data:
+          filename: "{{ base }}_visitor.jpg"
+      - action: camera.snapshot
+        target:
+          entity_id: camera.catcam_last_visit_summary
+        data:
+          filename: "{{ base }}_summary.jpg"
+
+  - id: catcam_prune_images
+    alias: "CatCam: delete old visit images"
+    triggers:
+      - trigger: time
+        at: "04:00:00"
+    actions:
+      - action: shell_command.catcam_prune

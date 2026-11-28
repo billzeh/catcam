@@ -74,11 +74,12 @@ A Raspberry Pi that watches the cats' food dish. When the PIR motion sensor trig
 A Python script running as a systemd service on the Pi:
 
 - **Motion:** `gpiozero` on GPIO17. A **visit** starts on the first trigger and ends after **about 30 s with no motion**, so H- or L-mode pulses both become one clean event.
-- **Camera:** `picamera2`. Take a snapshot when a visit starts, and possibly periodic snapshots or a short clip during the visit.
+- **Camera:** `picamera2`. Take a snapshot when a visit starts and every 3 s during it. When it ends, pick the frame that differs most from the empty dish, and tile up to six frames into a summary (`frames.py`).
 - **MQTT:** `paho-mqtt`, connecting to the Home Assistant Mosquitto broker. **Credentials go in a local config/env file that is git-ignored, never in the script** (see `.gitignore`).
 - **Home Assistant MQTT discovery** so the entities appear automatically:
   - `binary_sensor` "Cat at dish" (device class `occupancy` or `motion`)
-  - `camera` showing the latest snapshot (MQTT camera entity)
+  - `camera` "Snapshot": the latest frame, often an empty dish
+  - `camera` "Last visitor" (best frame) and "Last visit summary" (contact sheet), updated only when a visit ends
   - Possibly a sensor for the last visit's duration or time
 - **Warm-up:** ignore the PIR for about 60 s after boot (it gives false triggers while settling).
 - **Optional later:** live view via a streaming server (e.g. MediaMTX or go2rtc) added to Home Assistant as a generic camera.
@@ -88,7 +89,7 @@ A Python script running as a systemd service on the Pi:
 Files are in `catcam/`. Copy them to `~/catcam/` on the Pi, then:
 
 ```bash
-sudo apt install -y --no-install-recommends python3-picamera2 python3-paho-mqtt python3-gpiozero python3-lgpio
+sudo apt install -y --no-install-recommends python3-picamera2 python3-paho-mqtt python3-gpiozero python3-lgpio python3-pil python3-numpy
 cd ~/catcam
 cp catcam.env.example catcam.env && chmod 600 catcam.env
 nano catcam.env                       # set MQTT_HOST, MQTT_USER, MQTT_PASSWORD
@@ -103,7 +104,18 @@ sudo systemctl enable --now catcam
 journalctl -u catcam -f
 ```
 
-MQTT topics (prefix `catcam/`): `status` (online/offline), `visit` (ON/OFF), `snapshot` (JPEG), `last_visit` (JSON `start`, `duration_s`). All are retained.
+MQTT topics (prefix `catcam/`): `status` (online/offline), `visit` (ON/OFF), `snapshot`, `visitor` and `summary` (JPEG), `last_visit` (JSON `start`, `duration_s`, `has_images`). All are retained.
+
+### Visit history in Home Assistant
+
+Copy `homeassistant/catcam_package.yaml` to `/config/packages/` and make sure `configuration.yaml` has:
+
+```yaml
+homeassistant:
+  packages: !include_dir_named packages
+```
+
+Restart Home Assistant. Each visit's two images are then saved to `/media/catcam/YYYY-MM/`; browse them under **Media**. Images older than 30 days are deleted daily. If your entity IDs differ from those in the package, edit them to match.
 
 ### Home Assistant requirements
 - Home Assistant with the **Mosquitto broker** add-on (or any MQTT broker) and the **MQTT integration**
